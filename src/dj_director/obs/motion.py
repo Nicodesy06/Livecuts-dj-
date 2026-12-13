@@ -1,4 +1,4 @@
-"""Light zoom between shots (0.6, opt-in): the camera's scene item is scaled for a fraction of a second.
+"""Light zoom between shots or throughout each shot (opt-in).
 
 OBS has no built-in zoom transition, so the zoom is made on the camera itself:
 in every camera scene the largest visible item (the camera) is scaled about its
@@ -9,6 +9,7 @@ own centre through ``SetSceneItemTransform``.
   1 + a while still off air - settles back to 1 (decelerating). The classic
   "zoom through" of club edits, kept light (default a = 4 %).
 * **settle**: only the incoming shot settles from 1 + a.
+* **continuous**: alternate direction and approach the limit until the next cut.
 
 The scale never goes below 1, so no border ever shows. Overlays (logos, text)
 in the scene are left alone. An outgoing scene is put back exactly as found once
@@ -23,7 +24,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import queue
 import threading
 import time
@@ -111,9 +111,9 @@ def ease_out(x: float) -> float:
     return 1.0 - (1.0 - x) ** 3
 
 
-def drift_curve(x: float) -> float:
-    # 63% in eight seconds, then progressively slower. Negligible motion after 64s.
-    return -math.expm1(-8.0 * x) / -math.expm1(-8.0)
+def drift_curve(seconds: float) -> float:
+    """Reach half the selected zoom in eight seconds without a fixed end time."""
+    return seconds / (seconds + 8.0)
 
 
 def zoom_timing(beat_period: float) -> tuple[float, float]:
@@ -182,7 +182,7 @@ class ZoomAnimator:
 
     def drift(self, scene: str, amount: float, inward: bool) -> None:
         start, end = (1.0, 1.0 + amount) if inward else (1.0 + amount, 1.0)
-        self._q.put(("anim", scene, 64.0, start, end, drift_curve))
+        self._q.put(("anim", scene, None, start, end, drift_curve))
 
     def settle(self, scene: str, duration: float) -> None:
         """Scene that just went on air eases back to 1 from wherever it is."""
@@ -257,7 +257,7 @@ class ZoomAnimator:
             self._resets = [(d, s) for d, s in self._resets if s != scene]
             if k0 is not None and abs(st.k - k0) > 1e-6:
                 self._apply(scene, st, k0)
-            if dur <= 0:
+            if dur is not None and dur <= 0:
                 self._anims.pop(scene, None)
                 self._apply(scene, st, k1)
             else:
@@ -278,9 +278,10 @@ class ZoomAnimator:
             if st is None:
                 self._anims.pop(scene, None)
                 continue
-            x = min(1.0, (now - t0) / dur)
+            # An open-ended shot uses elapsed seconds instead of a fraction.
+            x = now - t0 if dur is None else min(1.0, (now - t0) / dur)
             self._apply(scene, st, k0 + (k1 - k0) * ease(x))
-            if x >= 1.0:
+            if dur is not None and x >= 1.0:
                 self._anims.pop(scene, None)
         due = [s for d, s in self._resets if d <= now]
         self._resets = [(d, s) for d, s in self._resets if d > now]

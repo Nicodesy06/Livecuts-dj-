@@ -286,6 +286,21 @@ def test_italian_cut_restored_when_stinger_already_selected(obs):
         c.stop()
 
 
+def test_drift_continues_on_long_shots(tmp_path):
+    from unittest.mock import Mock
+    from dj_director.obs.motion import ZoomAnimator, _Scene
+    z = ZoomAnimator("127.0.0.1", 4455, lambda: "", tmp_path / "restore.json")
+    z.client = Mock(connected=True)
+    z._scenes["A"] = st = _Scene(1, FULL)
+    z._scene = Mock(return_value=st)
+    z.drift("A", .03, True)
+    z._handle(z._q.get_nowait(), 0)
+    z._step(65)
+    k = st.k
+    z._step(120)
+    assert 1.0 < k < st.k < 1.03
+
+
 def test_drift_reverses_and_restores(obs, tmp_path):
     from dj_director.obs.motion import ZoomAnimator
     z = ZoomAnimator("127.0.0.1", obs.port, lambda: "", tmp_path / "restore.json")
