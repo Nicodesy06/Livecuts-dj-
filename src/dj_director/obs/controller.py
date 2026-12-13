@@ -16,6 +16,10 @@
   It is selected right before that one cut and the transition that was
   current is put back as soon as it has finished (and in any case before the
   next cut), all on the command thread so no other cut can use it by mistake.
+  0.6.1: "finished" is OBS's ``SceneTransitionEnded`` (a stinger's length is
+  not reported by obs-websocket, and OBS may ignore a change made while it
+  plays); the put-back is verified and retried, and the user's own transition
+  is remembered, so OBS never stays on the custom one.
 * Request lifecycle (0.4): a queued command replaced by a newer one, or
   dropped because of a manual change / stop, is reported as
   ``SceneSwitchCancelled``. After a timeout the request stays "expected" for
@@ -41,6 +45,9 @@ from dj_director.obs.client import ObsAuthError, ObsClient, ObsError
 log = logging.getLogger(__name__)
 EXPECT_WINDOW = 3.0   # s within which a program change is attributed to our own command
 POLL_PROGRAM_S = 5.0  # re-read the Program scene this often (catches missed events)
+SPECIAL_MAX_S = 8.0   # without a "transition ended" event, put the user's transition back after this anyway
+PUT_BACK_RETRY_S = 0.25
+PUT_BACK_TRIES = 40     # 10 s of retries: covers a long stinger when OBS sends no events
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,13 @@ class ObsController:
         self._cmd: Optional[tuple] = None              # (scene, correlation id, queued at, transition)
         self._transition_lock = threading.RLock()     # a special transition is current only for its cut
         self._restore_transition: Optional[tuple[str, float]] = None   # (name to put back, due)
+        self._special_running = False                  # our transition started and OBS has not ended it yet
+        self._special_seen = False                     # OBS reported its start: wait for its end event
+        self._special_deadline = 0.0                   # put back by then even without the "ended" event
+        self._special_name = ""                        # the custom transition last used
+        self._normal_transition = ""                   # the user's own transition, as last seen before ours
+        self._put_back_tries = 0
+        self._our_sets: list[tuple[str, float]] = []   # transition changes we requested (to tell the user's)
         self.transition = ""                           # the user's current transition and its duration
         self.transition_ms = 0.0
         self._cmd_thread: Optional[threading.Thread] = None
@@ -260,6 +274,14 @@ class ObsController:
                 log.info("external program change -> %s", name)
                 self.on_external_change(ExternalSceneChange(time.monotonic(), name))
             self.on_status(self.status())
+        elif etype == "SceneTransitionStarted":
+            with self._lock:
+                if self._special_running and data.get("transitionName", "") == self._special_name:
+                    self._special_seen = True
+        elif etype in ("SceneTransitionEnded", "SceneTransitionVideoEnded"):
+            self._on_transition_ended(data.get("transitionName", ""))
+        elif etype == "CurrentSceneTransitionChanged":
+            self._on_transition_changed(data.get("transitionName", ""))
         elif etype == "CurrentPreviewSceneChanged":
             with self._lock:
                 self.preview = data.get("sceneName", "")
@@ -370,9 +392,9 @@ class ObsController:
                 cur = self.client.request("GetCurrentSceneTransition", timeout=t)
                 prev = cur.get("transitionName", "")
                 if prev != name:
-                    self.client.request("SetCurrentSceneTransition", {"transitionName": name}, timeout=t)
+                    self._set_transition(name)
                     cur = self.client.request("GetCurrentSceneTransition", timeout=t)
-                    self.client.request("SetCurrentSceneTransition", {"transitionName": prev}, timeout=t)
+                    self._set_transition(prev)
                 fps = 60.0
                 try:
                     v = self.client.request("GetVideoSettings", timeout=t)
@@ -389,32 +411,118 @@ class ObsController:
             cur = self.client.request("GetCurrentSceneTransition", timeout=self.cfg.request_timeout)
         except Exception:
             return
+        name = cur.get("transitionName", "") or ""
+        heal = False
         with self._lock:
-            if self._restore_transition is None:          # not while our special one is selected
-                self.transition = cur.get("transitionName", "") or ""
+            if self._restore_transition is not None:      # not while our special one is selected
+                return
+            normal = self._normal_transition
+            if name and name == self._special_name and normal and normal != name:
+                # OBS is still on our custom transition (a put-back was lost): put the user's back
+                self._restore_transition = (normal, time.monotonic())
+                self._put_back_tries = 0
+                heal = True
+            else:
+                self.transition = name
                 d = cur.get("transitionDuration")
                 self.transition_ms = 0.0 if cur.get("transitionKind") == "cut_transition" else (
                     float(d) if isinstance(d, (int, float)) else 300.0)
+        if heal:
+            log.warning("OBS still on the custom transition %r: putting %r back", name, normal)
+            with self._cmd_lock:
+                self._cmd_lock.notify_all()
+
+    def _set_transition(self, name: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._our_sets = [(n, t) for n, t in self._our_sets if now - t < EXPECT_WINDOW] + [(name, now)]
+        self.client.request("SetCurrentSceneTransition", {"transitionName": name},
+                            timeout=self.cfg.request_timeout)
+
+    def _on_transition_ended(self, name: str) -> None:
+        """OBS finished a transition: if it was our custom one, the user's can go back now."""
+        with self._lock:
+            r = self._restore_transition
+            if r is None or not self._special_running or (name and name != self._special_name):
+                return
+            self._special_running = False
+            if r[1] != float("inf"):
+                self._restore_transition = (r[0], min(r[1], time.monotonic()))
+        with self._cmd_lock:
+            self._cmd_lock.notify_all()
+
+    def _on_transition_changed(self, name: str) -> None:
+        """A transition change we did not ask for is the operator's choice: respect it."""
+        with self._lock:
+            now = time.monotonic()
+            self._our_sets = [(n, t) for n, t in self._our_sets if now - t < EXPECT_WINDOW]
+            i = next((k for k, (n, _) in enumerate(self._our_sets) if n == name), None)
+            if i is not None:
+                del self._our_sets[i]
+                return
+            if not name:
+                return
+            log.info("transition changed in OBS -> %s", name)
+            self._normal_transition = name
+            if self._restore_transition is not None and self._restore_transition[1] != float("inf"):
+                self._restore_transition = None         # the operator took over: nothing to put back
+                self._special_running = False
+                self._put_back_tries = 0
 
     def _put_back_transition(self, force: bool = False) -> None:
         r = self._restore_transition
-        if r is None or (not force and time.monotonic() < r[1]):
+        if r is None:
             return
-        self._restore_transition = None
+        now = time.monotonic()
+        if not force and (now < r[1] or self._waiting_end()):
+            return
+        name = r[0]
+        ok = False
         try:
-            self.client.request("SetCurrentSceneTransition", {"transitionName": r[0]},
-                                timeout=self.cfg.request_timeout)
+            self._set_transition(name)
+            cur = self.client.request("GetCurrentSceneTransition", timeout=self.cfg.request_timeout)
+            ok = (cur.get("transitionName", "") or "") == name
         except Exception as e:
-            log.warning("could not put back transition %r: %s", r[0], e)
+            log.warning("could not put back transition %r: %s", name, e)
+        with self._lock:
+            if self._restore_transition is not r:          # the operator changed it meanwhile
+                return
+            if ok:
+                self._restore_transition = None
+                self._special_running = False
+                self._put_back_tries = 0
+                return
+            self._put_back_tries += 1
+            if self._put_back_tries >= PUT_BACK_TRIES:
+                log.error("OBS did not take back transition %r; giving up", name)
+                self._restore_transition = None
+                self._special_running = False
+                self._put_back_tries = 0
+                return
+            self._restore_transition = (name, now + PUT_BACK_RETRY_S)   # OBS ignored it (still playing?): retry
+        log.info("transition %r not back yet (try %d): retrying", name, self._put_back_tries)
+
+    def _put_back_due(self) -> Optional[float]:
+        """When the user's transition is to go back (None: nothing to put back)."""
+        with self._lock:
+            r = self._restore_transition
+            if r is None:
+                return None
+            return max(r[1], self._special_deadline) if self._waiting_end() else r[1]
+
+    def _waiting_end(self) -> bool:
+        """Our transition is playing and OBS reports transitions: wait for its end, not a guess."""
+        return self._special_running and self._special_seen and time.monotonic() < self._special_deadline
 
     def _command_loop(self) -> None:
         while not self._stop.is_set():
             with self._cmd_lock:
                 while self._cmd is None and not self._stop.is_set():
-                    r = self._restore_transition
-                    wait = 0.5 if r is None else min(0.5, max(0.01, r[1] - time.monotonic()))
+                    due = self._put_back_due()
+                    wait = 0.5 if due is None else min(0.5, max(0.01, due - time.monotonic()))
                     self._cmd_lock.wait(wait)
-                    if self._cmd is None and r is not None and time.monotonic() >= r[1]:
+                    due = self._put_back_due()
+                    if self._cmd is None and due is not None and time.monotonic() >= due:
                         break
                 if self._stop.is_set():
                     with self._transition_lock:
@@ -434,15 +542,25 @@ class ObsController:
 
     def _switch(self, scene: str, cid: int, transition: Optional[TransitionInfo]) -> None:
         self._put_back_transition(force=True)            # never let a normal cut use a special transition
+        special = False
         if transition is not None:
             try:
                 prev = self.client.request("GetCurrentSceneTransition",
-                                           timeout=self.cfg.request_timeout).get("transitionName", "")
+                                           timeout=self.cfg.request_timeout).get("transitionName", "") or ""
+                with self._lock:
+                    normal = self._normal_transition
+                if prev == transition.name and normal and normal != transition.name:
+                    prev = normal                       # still on ours from an earlier cut: the user's is known
                 if prev and prev != transition.name:
-                    self._restore_transition = (prev, float("inf"))      # before: the poll must not adopt it
-                    self.client.request("SetCurrentSceneTransition", {"transitionName": transition.name},
-                                        timeout=self.cfg.request_timeout)
-                    self._restore_transition = (prev, time.monotonic() + transition.duration_ms / 1000.0 + 0.3)
+                    with self._lock:
+                        self._normal_transition = prev
+                        self._special_name = transition.name
+                        self._restore_transition = (prev, float("inf"))  # before: the poll must not adopt it
+                        self._special_running = True
+                        self._special_seen = False
+                        self._put_back_tries = 0
+                    special = True
+                    self._set_transition(transition.name)
             except Exception as e:
                 log.warning("custom transition %r not used: %s", transition.name, e)
         with self._lock:
@@ -453,17 +571,38 @@ class ObsController:
         try:
             self.client.request("SetCurrentProgramScene", data, timeout=self.cfg.request_timeout)
             rt = (time.perf_counter() - t0) * 1000
+            if special:
+                self._arm_put_back(transition, ran=True)
             self.last_round_trip_ms = rt
             self.on_switch_result(SceneSwitchConfirmed(time.monotonic(), scene, cid, rt))
         except TimeoutError as e:
             # OBS may still apply it: keep it "expected" so a late change is not taken for the operator
+            if special:
+                self._arm_put_back(transition, ran=True)
             log.warning("scene switch to %s timed out: %s", scene, e)
             self.on_switch_result(SceneSwitchFailed(time.monotonic(), scene, cid, f"timed out: {e}"))
         except Exception as e:
             with self._lock:
                 self._expected = [(n, t) for n, t in self._expected if n != scene]
+            if special:
+                self._arm_put_back(transition, ran=False)
             log.warning("scene switch to %s failed: %s", scene, e)
             self.on_switch_result(SceneSwitchFailed(time.monotonic(), scene, cid, str(e)))
+
+    def _arm_put_back(self, transition: TransitionInfo, ran: bool) -> None:
+        """After the cut: put the user's transition back once OBS says ours ended (or by the deadline)."""
+        now = time.monotonic()
+        with self._lock:
+            r = self._restore_transition
+            if r is None or r[1] != float("inf"):
+                return
+            dur = max(transition.duration_ms / 1000.0, 0.3)
+            if not ran:
+                self._special_running = False
+                self._restore_transition = (r[0], now)
+                return
+            self._special_deadline = now + dur + SPECIAL_MAX_S
+            self._restore_transition = (r[0], now + (0.0 if not self._special_running else dur + 0.3))
 
     # ------------------------------------------------------------------ one-shot test (wizard)
     @staticmethod

@@ -16,6 +16,7 @@ import json
 import math
 import secrets
 import threading
+import time
 import uuid
 from typing import Optional
 
@@ -47,11 +48,17 @@ class FakeObsServer:
                             {"transitionName": "Fade", "transitionKind": "fade_transition",
                              "transitionFixed": False},
                             {"transitionName": "Stinger DJ", "transitionKind": "obs_stinger_transition",
-                             "transitionFixed": False}]
+                             "transitionFixed": True}]                   # as in OBS: no duration reported
         self.transition = "Cut"
         self.transition_duration = 300
         self.stinger_settings = {"path": "C:/stinger.webm", "transition_point": 450, "tp_type": 0}
         self.program_transitions: list[tuple[str, str]] = []      # (scene, transition used)
+        # 0.6.1: transitions take time (a stinger its video's length) and send Started / Ended events;
+        # like OBS can, a change of transition requested while one plays is acknowledged but ignored
+        self.stinger_ms = 1200
+        self.ignore_change_while_playing = True
+        self.send_transition_events = True
+        self._playing_until = 0.0
         from dj_director.visual.imaging import warm_up
         warm_up()
         self._clients = set()
@@ -77,6 +84,29 @@ class FakeObsServer:
                 ws.send(msg)
             except Exception:
                 pass
+
+    @property
+    def transition_playing(self) -> bool:
+        return time.monotonic() < self._playing_until
+
+    def _play_transition(self) -> None:
+        tr = next(t for t in self.transitions if t["transitionName"] == self.transition)
+        if tr["transitionKind"] == "cut_transition":
+            return
+        ms = self.stinger_ms if tr["transitionKind"] == "obs_stinger_transition" else self.transition_duration
+        name = self.transition
+        self._playing_until = time.monotonic() + ms / 1000.0
+        if self.send_transition_events:
+            self.broadcast("SceneTransitionStarted", {"transitionName": name})
+
+        def end() -> None:
+            if self.send_transition_events:
+                self.broadcast("SceneTransitionEnded", {"transitionName": name})
+        threading.Timer(ms / 1000.0 + 0.01, end).start()
+
+    def operator_set_transition(self, name: str) -> None:
+        self.transition = name
+        self.broadcast("CurrentSceneTransitionChanged", {"transitionName": name})
 
     def operator_switch(self, name: str) -> None:
         self.program = name
@@ -189,6 +219,7 @@ class FakeObsServer:
             else:
                 self.program = name
                 self.program_transitions.append((name, self.transition))
+                self._play_transition()
                 self.broadcast("CurrentProgramSceneChanged", {"sceneName": name, "sceneUuid": self._uuid(name)})
         elif rtype in ("GetSceneItemList", "GetSceneItemTransform", "SetSceneItemTransform"):
             name = data.get("sceneName", "")
@@ -222,7 +253,11 @@ class FakeObsServer:
                     if tr["transitionKind"] == "obs_stinger_transition" else {}}
         elif rtype == "SetCurrentSceneTransition":
             if any(t["transitionName"] == data.get("transitionName") for t in self.transitions):
-                self.transition = data["transitionName"]
+                if not (self.ignore_change_while_playing and self.transition_playing):
+                    changed = self.transition != data["transitionName"]
+                    self.transition = data["transitionName"]
+                    if changed:
+                        self.broadcast("CurrentSceneTransitionChanged", {"transitionName": self.transition})
             else:
                 ok, code, comment = False, 600, "No transition was found"
         elif rtype == "GetSourceScreenshot":

@@ -27,6 +27,7 @@ def wait(cond, timeout=5.0):
 @pytest.fixture
 def app(tmp_path, isolated_home):
     srv = FakeObsServer(scenes=["Cam M", "Cam D", "Cam S"]).start()
+    srv.stinger_ms = 600                   # shorter than the 1 s cut gap of this fast test
     tr = generate(bpm=124, sections=[Section("g", 96, ("kick", "hat", "clap", "bass"))])
     wav = tmp_path / "set.wav"
     sf.write(wav, tr.audio, tr.sr)
@@ -64,7 +65,9 @@ def test_zoom_and_occasional_custom_transition_end_to_end(app):
     used = [t for _, t in cuts()]
     assert "Stinger DJ" in used and "Cut" in used
     assert used.count("Stinger DJ") <= len(used) // 2                  # now and then, not every cut
-    assert srv.transition == "Cut"                                       # the user's transition is back
+    assert wait(lambda: srv.transition == "Cut", 3)                      # the user's transition is back
+    # after a custom transition the next cut is back on the user's (OBS never stays on ours)
+    assert all(not (a == b == "Stinger DJ") for a, b in zip(used, used[1:])), used
     # the zoom animated the cameras and left every scene exactly as it found it
     assert len(srv.transform_log) > 20 and all(i == 1 for _, i, _ in srv.transform_log)
     assert max(f.get("scaleX", 1.0) for _, _, f in srv.transform_log) == pytest.approx(1.05)

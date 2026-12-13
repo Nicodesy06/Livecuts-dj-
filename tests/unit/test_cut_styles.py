@@ -235,7 +235,9 @@ def test_custom_transition_only_for_its_cut(obs):
         assert c.transition == "Fade" and c.transition_ms == 300
         c.switch_program("B", 1, info)
         assert wait(lambda: len(results) == 1)
-        c.switch_program("C", 2)                                   # a normal cut right after
+        assert obs.transition_playing and obs.transition == "Stinger DJ"   # not taken away while it plays
+        assert wait(lambda: obs.transition == "Fade", 3)                   # back once OBS says it ended
+        c.switch_program("C", 2)                                           # a normal cut afterwards
         assert wait(lambda: len(results) == 2)
         assert obs.program_transitions == [("B", "Stinger DJ"), ("C", "Fade")]
         c.switch_program("A", 3, info)
@@ -243,3 +245,63 @@ def test_custom_transition_only_for_its_cut(obs):
     finally:
         c.stop()
     assert obs.transition == "Fade"
+
+
+def _controller(obs):
+    from dj_director.config.schema import ObsConfig
+    from dj_director.obs.controller import ObsController
+    c = ObsController(ObsConfig(port=obs.port), lambda: "")
+    results = []
+    c.on_switch_result = results.append
+    c.start()
+    assert wait(lambda: c.can_switch())
+    return c, results
+
+
+def test_the_users_transition_comes_back_after_every_custom_one(obs):
+    """Regression (0.6.0): OBS ignored the put-back while the stinger played and stayed on it for good."""
+    obs.transition = "Fade"
+    c, results = _controller(obs)
+    try:
+        info = c.probe_transition("Stinger DJ")
+        for i, scene in enumerate(["B", "C", "A", "B", "C", "A"]):
+            c.switch_program(scene, i + 1, info if i % 2 == 0 else None)
+            assert wait(lambda: len(results) == i + 1)
+            assert wait(lambda: obs.transition == "Fade" and not obs.transition_playing, 4), i
+        assert [t for _, t in obs.program_transitions] == ["Stinger DJ", "Fade"] * 3
+    finally:
+        c.stop()
+
+
+def test_put_back_without_transition_events_and_when_obs_was_left_on_ours(obs):
+    obs.transition = "Fade"
+    obs.send_transition_events = False                      # an OBS that does not report the end
+    c, results = _controller(obs)
+    try:
+        info = c.probe_transition("Stinger DJ")
+        c.switch_program("B", 1, info)
+        assert wait(lambda: len(results) == 1)
+        assert wait(lambda: obs.transition == "Fade", 4)        # verified and retried until OBS takes it
+        obs.send_transition_events = True
+        obs.transition = "Stinger DJ"                           # left on ours (a lost put-back), no event
+        c.switch_program("C", 2, info)                          # the next custom cut knows the user's one
+        assert wait(lambda: len(results) == 2) and wait(lambda: obs.transition == "Fade", 4)
+        obs.transition = "Stinger DJ"                           # left on ours again: the poll repairs it
+        assert wait(lambda: obs.transition == "Fade", 8)
+    finally:
+        c.stop()
+
+
+def test_a_transition_the_operator_chooses_in_obs_is_respected(obs):
+    obs.transition = "Fade"
+    c, results = _controller(obs)
+    try:
+        info = c.probe_transition("Stinger DJ")
+        obs.operator_set_transition("Cut")
+        c.switch_program("B", 1, info)
+        assert wait(lambda: len(results) == 1) and wait(lambda: obs.transition == "Cut", 4)
+        obs.operator_set_transition("Stinger DJ")               # the operator wants it as their own
+        time.sleep(6)                                           # past a poll: not "repaired"
+        assert obs.transition == "Stinger DJ"
+    finally:
+        c.stop()

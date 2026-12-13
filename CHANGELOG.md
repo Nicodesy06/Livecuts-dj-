@@ -3,6 +3,17 @@
 Tutte le modifiche rilevanti di DJ Director AI. Formato ispirato a
 [Keep a Changelog](https://keepachangelog.com/it/1.1.0/); versioni [SemVer](https://semver.org/lang/it/).
 
+## [0.6.1] — 2026-12-13 · Correzione: la transizione personalizzata non restava più attiva
+
+### Corretto
+- Dopo la transizione personalizzata OBS poteva restare su di essa per tutti i tagli successivi, invece
+  di tornare alla tua. Causa: la durata di uno stinger non è comunicata da OBS, quindi la tua transizione
+  veniva rimessa dopo circa mezzo secondo, mentre lo stinger era ancora in corso, e OBS ignorava il cambio.
+- Ora la tua transizione viene rimessa quando OBS segnala la fine di quella personalizzata (evento
+  `SceneTransitionEnded`). Il cambio viene poi verificato e ripetuto finché OBS lo accetta.
+- La tua transizione viene ricordata: se OBS risulta ancora sulla personalizzata, al taglio successivo o
+  al controllo periodico (ogni 5 s) torna la tua. Una transizione scelta da te in OBS viene rispettata.
+
 ## [0.6.0] — 2026-10-28 · Zoom tra le inquadrature e transizione personalizzata
 
 ### Aspetto dei tagli in OBS (facoltativo, pagina Regia)
