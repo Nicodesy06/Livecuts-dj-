@@ -302,6 +302,20 @@ Host, porta e password (salvata **cifrata** con la protezione di Windows), più 
       stinger, metà durata per le dissolvenze) e la fa partire in anticipo, così il cambio cade sul beat.
     - La sceglie solo per quel taglio e poi rimette la tua transizione abituale. Mai sui gesti al mixer,
       che devono essere secchi.
+  - **Zoom continuo alternato per tutta l’inquadratura**. Attiva lo zoom, scegli questo stile e prova
+    il 3%. La prima camera si avvicina e la seconda si allontana. Il movimento rallenta nei piani lunghi
+    e rimane entro il limite scelto. Pausa e Stop ripristinano l’inquadratura.
+  - **Alterna Taglio e Stinger dopo un numero casuale di tagli**. Attiva la transizione personalizzata,
+    seleziona lo Stinger e spunta questa opzione. Dopo 25–30 cambi normali confermati da OBS, la regia
+    usa lo Stinger al prossimo cambio adatto e torna a Taglio. Puoi cambiare entrambi i limiti.
+    Per la prova inserisci 1 e 1. I cambi di emergenza e i gesti del DJ mantengono il taglio netto.
+    In OBS disattiva gli script che cambiano transizione e le transizioni specifiche delle scene.
+  - **Intro a inizio registrazione (LIVE)**. In OBS aggiungi una fonte multimediale, per esempio
+    `HMIntro`, con il filmato di apertura. Disattiva ripetizione, riavvio all'attivazione e chiusura
+    quando inattiva. Attiva la scomparsa alla fine. In ogni scena aggiungi la stessa fonte esistente
+    sopra la camera e lasciala visibile. Inserisci il nome esatto in Regia, salva e avvia la regia
+    automatica in LIVE prima di registrare. Al comando di registrazione OBS il video riparte una volta.
+    Sarà visibile anche in un eventuale streaming del Program. Lascia vuoto il nome per disattivarlo.
   - Nella Dashboard, *Prossimo taglio* indica se arriverà con zoom o con la tua transizione.
 - **Calibrazione della sincronizzazione**: vedi il capitolo 10.
 - **Avanzate**: tutti i parametri del motore. Tra questi:

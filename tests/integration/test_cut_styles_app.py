@@ -88,3 +88,26 @@ def test_shadow_mode_never_touches_obs(app):
     time.sleep(12)
     ctrl.stop_director()
     assert srv.transform_log == [] and srv.program_transitions == [] and srv.transition == "Cut"
+
+
+def test_intro_restarts_once_per_recording_only_in_live(app):
+    ctrl, srv = app
+    ctrl.config.transitions.intro_input = "Hausmusik intro"
+    actions = lambda: [d for t, d in srv.requests if t == "TriggerMediaInputAction"]
+    def emit(state):
+        srv.broadcast("RecordStateChanged", {"outputState": "OBS_WEBSOCKET_OUTPUT_" + state})
+    emit("STARTED")
+    emit("STOPPED")
+    time.sleep(.2)
+    assert not actions()
+    ctrl.start_director(shadow=False)
+    assert wait(lambda: ctrl.status.name == "LIVE")
+    emit("STARTING")
+    emit("STARTED")
+    emit("RESUMED")
+    assert wait(actions)
+    emit("STOPPED")
+    emit("STARTED")
+    assert wait(lambda: len(actions()) == 2)
+    assert actions() == [{"inputName": "Hausmusik intro",
+                          "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"}] * 2

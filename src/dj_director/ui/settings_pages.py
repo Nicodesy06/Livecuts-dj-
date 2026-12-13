@@ -664,6 +664,7 @@ class DirectorPage(QWidget):  # noqa: D101
         self.zoom_style = QComboBox()
         self.zoom_style.addItem(tr("Zoom through: the old shot pushes in, the new one settles"), "through")
         self.zoom_style.addItem(tr("Only the new shot settles"), "settle")
+        self.zoom_style.addItem(tr("Continuous zoom alternating in and out"), "continuous")
         self.special = QCheckBox(tr("Now and then, my own OBS transition instead of a cut"))
         trow = QHBoxLayout()
         self.special_name = QComboBox()
@@ -675,6 +676,16 @@ class DirectorPage(QWidget):  # noqa: D101
         self.special_every = QSpinBox(); self.special_every.setRange(3, 200)
         self.special_every.setPrefix(tr("about one cut in "))
         self.special_moments = QCheckBox(tr("Prefer drops, re-entries and phrase starts"))
+        self.random_cuts = QCheckBox(tr("Alternate Cut and Stinger after a random number of cuts"))
+        self.cut_min, self.cut_max = QSpinBox(), QSpinBox()
+        for spin in (self.cut_min, self.cut_max):
+            spin.setRange(1, 200)
+        interval = QHBoxLayout()
+        interval.addWidget(self.cut_min)
+        interval.addWidget(label(tr("to")))
+        interval.addWidget(self.cut_max)
+        self.intro_input = QLineEdit()
+        self.intro_input.setPlaceholderText(tr("OBS media source name (optional)"))
         lf.addRow("", self.zoom)
         lf.addRow(tr("Zoom amount"), self.zoom_amount)
         lf.addRow(tr("Zoom style"), self.zoom_style)
@@ -682,11 +693,17 @@ class DirectorPage(QWidget):  # noqa: D101
         lf.addRow(tr("OBS transition"), trow)
         lf.addRow(tr("How often"), self.special_every)
         lf.addRow("", self.special_moments)
-        lf.addRow("", label(tr("The zoom enlarges the camera in its OBS scene for a fraction of a second, about its "
-                               "centre and never below its size, so no border shows; logos and overlays stay still "
-                               "and every scene is put back as it was. The custom transition (e.g. a stinger) is "
-                               "selected only for that cut and started early so its change lands on the beat. "
-                               "Shadow mode never touches OBS."), "Faint", wrap=True))
+        lf.addRow("", self.random_cuts)
+        lf.addRow(tr("Normal cuts before Stinger"), interval)
+        lf.addRow(tr("Intro on recording start (LIVE)"), self.intro_input)
+        self.random_cuts.toggled.connect(self.special_every.setDisabled)
+        self.random_cuts.toggled.connect(self.special_moments.setDisabled)
+        for spin in (self.cut_min, self.cut_max):
+            spin.setEnabled(False)
+            self.random_cuts.toggled.connect(spin.setEnabled)
+        lf.addRow("", label(tr("For automatic cuts, turn off other OBS transition scripts. "
+                               "Use the same media source in every camera scene. "
+                               "Leave the intro field empty to disable it."), "Faint", wrap=True))
         v.addWidget(look)
         self._tworker = Worker()
         self._tworker.done.connect(self._transitions_read)
@@ -816,6 +833,10 @@ class DirectorPage(QWidget):  # noqa: D101
         if self.special_name.findText(t.special_name) < 0 and t.special_name:
             self.special_name.addItem(t.special_name)
         self.special_name.setCurrentText(t.special_name)
+        self.random_cuts.setChecked(t.random_cuts)
+        self.cut_min.setValue(t.cut_min)
+        self.cut_max.setValue(t.cut_max)
+        self.intro_input.setText(t.intro_input)
         self.special_every.setValue(t.special_every)
         self.special_moments.setChecked(t.special_on_moments)
         self.cal_slider.blockSignals(True)
@@ -893,6 +914,9 @@ class DirectorPage(QWidget):  # noqa: D101
         t.zoom_style = self.zoom_style.currentData()
         t.special_name = self.special_name.currentText().strip()
         t.special = self.special.isChecked() and bool(t.special_name)
+        t.random_cuts = self.random_cuts.isChecked()
+        t.cut_min, t.cut_max = sorted((self.cut_min.value(), self.cut_max.value()))
+        t.intro_input = self.intro_input.text().strip()
         t.special_every = self.special_every.value()
         t.special_on_moments = self.special_moments.isChecked()
         self.ctrl.apply_config(cfg)

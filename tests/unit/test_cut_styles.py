@@ -243,3 +243,74 @@ def test_custom_transition_only_for_its_cut(obs):
     finally:
         c.stop()
     assert obs.transition == "Fade"
+
+
+def test_random_cuts_count_completed_switches_not_plans():
+    cfg = TransitionsConfig(special=True, special_name="Hausmusik", random_cuts=True, cut_min=3, cut_max=3)
+    st = CutStyler(cfg)
+    assert styles(st, [dec()] * 8) == [CUT, CUT, CUT, SPECIAL] * 2
+    for _ in range(3):
+        st.on_cut(CUT)
+    assert st.plan(dec("exit: shot unusable"), 1, .9) == CUT
+    assert st.plan(dec(), 0, .9) == st.plan(dec(), 1, .9) == SPECIAL
+    st.on_cut(SPECIAL)
+    assert st.plan(dec(), 1, .9) == CUT
+
+
+def test_stinger_duration_does_not_inherit_previous_fade():
+    for duration in (None, 300):
+        info = transition_info(dict(transitionName="Hausmusik", transitionKind="obs_stinger_transition",
+                                    transitionDuration=duration, transitionSettings={"transition_point": 900}))
+        assert info.duration_ms >= 1800
+
+
+def test_italian_cut_restored_when_stinger_already_selected(obs):
+    from dj_director.config.schema import ObsConfig
+    from dj_director.obs.controller import ObsController
+    obs.transitions[0]["transitionName"] = "Taglio"
+    obs.transition = "Stinger DJ"
+    c = ObsController(ObsConfig(port=obs.port), lambda: "")
+    c.start()
+    try:
+        assert wait(c.can_switch)
+        info = c.probe_transition("Stinger DJ", force_cut=True)
+        assert info and obs.transition == "Taglio"
+        obs.transition = "Stinger DJ"
+        assert c.switch_program("B", 1, info)
+        assert wait(lambda: obs.program_transitions == [("B", "Stinger DJ")])
+        obs.broadcast("SceneTransitionEnded", {"transitionName": "Stinger DJ"})
+        assert wait(lambda: obs.transition == "Taglio", 1)
+        assert c.switch_program("C", 2)
+        assert wait(lambda: obs.program_transitions[-1] == ("C", "Taglio"))
+    finally:
+        c.stop()
+
+
+def test_drift_reverses_and_restores(obs, tmp_path):
+    from dj_director.obs.motion import ZoomAnimator
+    z = ZoomAnimator("127.0.0.1", obs.port, lambda: "", tmp_path / "restore.json")
+    z.start()
+    try:
+        assert wait(lambda: z.state == "running")
+        z.drift("A", .03, True)
+        assert wait(lambda: obs.scene_items("A")[0]["sceneItemTransform"]["scaleX"] > 1.0002)
+        z.reset("A")
+        z.drift("B", .03, False)
+        assert wait(lambda: 1.01 < obs.scene_items("B")[0]["sceneItemTransform"]["scaleX"] < 1.0298)
+        z.restore_all()
+        assert wait(lambda: not z.zoomed())
+    finally:
+        z.stop()
+
+
+def test_restore_retries_transient_failure_without_losing_target():
+    from dj_director.config.schema import ObsConfig
+    from dj_director.obs.controller import ObsController
+    from unittest.mock import Mock
+    ctrl = ObsController(ObsConfig(), lambda: "")
+    ctrl._restore_transition = ("Taglio", 0)
+    ctrl._select_transition = Mock(side_effect=[TimeoutError(), {"transitionName": "Taglio"}])
+    ctrl._put_back_transition()
+    assert ctrl._restore_transition[0] == "Taglio"
+    ctrl._put_back_transition(force=True)
+    assert ctrl._restore_transition is None

@@ -75,7 +75,9 @@ def transition_info(cur: dict, fps: float = 60.0) -> TransitionInfo:
         tp = float(settings.get("transition_point", 0) or 0)
         if int(settings.get("tp_type", 0) or 0) == 1:          # given in frames
             tp = tp * 1000.0 / max(fps, 1.0)
-        return TransitionInfo(name, kind, dur, tp)
+        # Fixed Stingers often report null or the duration of a previous fade.
+        # SceneTransitionEnded is authoritative. This is only the fallback timer.
+        return TransitionInfo(name, kind, max(dur, tp * 2, 1800), tp)
     return TransitionInfo(name, kind, dur, dur / 2.0)
 
 
@@ -84,6 +86,10 @@ class ObsController:
         self.cfg = cfg
         self.password_provider = password_provider
         self.client = ObsClient(on_event=self._on_event, on_disconnect=self._on_disconnect)
+        self.on_record_start: Callable[[], None] = lambda: None
+        self._recording = False
+        self._playing_transition = ""
+        self._transition_ended = threading.Event()
         self.on_status: Callable[[ObsStatusEvent], None] = lambda e: None
         self.on_external_change: Callable[[ExternalSceneChange], None] = lambda e: None
         self.on_scene_renamed: Callable[[str, str], None] = lambda old, new: None
@@ -246,7 +252,16 @@ class ObsController:
 
     # ------------------------------------------------------------------ events (reader thread)
     def _on_event(self, etype: str, data: dict) -> None:
-        if etype == "CurrentProgramSceneChanged":
+        if etype == "RecordStateChanged":
+            state = data.get("outputState")
+            if state == "OBS_WEBSOCKET_OUTPUT_STOPPED":
+                self._recording = False
+            elif state in ("OBS_WEBSOCKET_OUTPUT_STARTING", "OBS_WEBSOCKET_OUTPUT_STARTED") and not self._recording:
+                self._recording = True
+                self.on_record_start()
+        elif etype == "SceneTransitionEnded" and data.get("transitionName") == self._playing_transition:
+            self._transition_ended.set()
+        elif etype == "CurrentProgramSceneChanged":
             name = data.get("sceneName", "")
             with self._lock:
                 self.program = name
@@ -313,6 +328,7 @@ class ObsController:
     def _on_disconnect(self, reason: str) -> None:
         with self._lock:
             self.scenes_valid = False
+        self._recording = False
         log.warning("OBS disconnected: %s", reason)
         if self._want:
             self._set_state("disconnected", reason)
@@ -357,7 +373,30 @@ class ObsController:
             return []
         return [t.get("transitionName", "") for t in lst.get("transitions", []) if t.get("transitionName")]
 
-    def probe_transition(self, name: str) -> Optional[TransitionInfo]:
+    def restart_intro(self, name: str) -> None:
+        self.client.request("TriggerMediaInputAction", {
+            "inputName": name, "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART",
+        }, timeout=self.cfg.request_timeout)
+
+    def _select_transition(self, name: str) -> dict:
+        """The WebSocket acknowledgement may precede the actual UI change."""
+        t = self.cfg.request_timeout
+        self.client.request("SetCurrentSceneTransition", {"transitionName": name}, timeout=t)
+        deadline = time.monotonic() + 0.25
+        while True:
+            cur = self.client.request("GetCurrentSceneTransition", timeout=t)
+            if cur.get("transitionName") == name:
+                return cur
+            if time.monotonic() >= deadline:
+                raise ObsError(f"OBS did not select {name!r}, still using {cur.get('transitionName')!r}")
+            time.sleep(0.02)
+
+    def _cut_name(self) -> str:
+        items = self.client.request("GetSceneTransitionList", timeout=self.cfg.request_timeout)
+        return next((t["transitionName"] for t in items["transitions"]
+                     if t["transitionKind"] == "cut_transition"), "")
+
+    def probe_transition(self, name: str, force_cut: bool = False) -> Optional[TransitionInfo]:
         """Kind, duration and change point of a transition: selected for a moment, then put back.
 
         Holds the transition lock, so no cut can happen while it is selected.
@@ -369,10 +408,16 @@ class ObsController:
             try:
                 cur = self.client.request("GetCurrentSceneTransition", timeout=t)
                 prev = cur.get("transitionName", "")
+                if self._restore_transition is not None:
+                    return None
+                if force_cut or (prev == name and cur.get("transitionKind") == "obs_stinger_transition"):
+                    prev = self._cut_name() or prev
                 if prev != name:
-                    self.client.request("SetCurrentSceneTransition", {"transitionName": name}, timeout=t)
-                    cur = self.client.request("GetCurrentSceneTransition", timeout=t)
-                    self.client.request("SetCurrentSceneTransition", {"transitionName": prev}, timeout=t)
+                    self._restore_transition = (prev, time.monotonic())
+                    try:
+                        cur = self._select_transition(name)
+                    finally:
+                        self._put_back_transition(force=True)
                 fps = 60.0
                 try:
                     v = self.client.request("GetVideoSettings", timeout=t)
@@ -400,21 +445,26 @@ class ObsController:
         r = self._restore_transition
         if r is None or (not force and time.monotonic() < r[1]):
             return
-        self._restore_transition = None
         try:
-            self.client.request("SetCurrentSceneTransition", {"transitionName": r[0]},
-                                timeout=self.cfg.request_timeout)
+            self._select_transition(r[0])
         except Exception as e:
+            # Keep ownership across a transient refusal. Never arm a second
+            # custom transition before the previous restore is confirmed.
+            self._restore_transition = (r[0], time.monotonic() + 1.0)
             log.warning("could not put back transition %r: %s", r[0], e)
+        else:
+            self._restore_transition = None
+        self._playing_transition = ""
+        self._transition_ended.clear()
 
     def _command_loop(self) -> None:
         while not self._stop.is_set():
             with self._cmd_lock:
                 while self._cmd is None and not self._stop.is_set():
                     r = self._restore_transition
-                    wait = 0.5 if r is None else min(0.5, max(0.01, r[1] - time.monotonic()))
+                    wait = 0.5 if r is None else min(0.05, max(0.01, r[1] - time.monotonic()))
                     self._cmd_lock.wait(wait)
-                    if self._cmd is None and r is not None and time.monotonic() >= r[1]:
+                    if self._cmd is None and r is not None and (self._transition_ended.is_set() or time.monotonic() >= r[1]):
                         break
                 if self._stop.is_set():
                     with self._transition_lock:
@@ -423,7 +473,7 @@ class ObsController:
                 cmd, self._cmd = self._cmd, None
             if cmd is None:
                 with self._transition_lock:
-                    self._put_back_transition()
+                    self._put_back_transition(force=self._transition_ended.is_set())
                 continue
             scene, cid, queued, transition = cmd
             if time.monotonic() - queued > 2.0:
@@ -434,17 +484,29 @@ class ObsController:
 
     def _switch(self, scene: str, cid: int, transition: Optional[TransitionInfo]) -> None:
         self._put_back_transition(force=True)            # never let a normal cut use a special transition
+        if self._restore_transition is not None:
+            self.on_switch_result(SceneSwitchFailed(time.monotonic(), scene, cid, "transition not restored"))
+            return
+        special = False
         if transition is not None:
             try:
                 prev = self.client.request("GetCurrentSceneTransition",
                                            timeout=self.cfg.request_timeout).get("transitionName", "")
+                if prev == transition.name and transition.kind == "obs_stinger_transition":
+                    prev = self._cut_name()
                 if prev and prev != transition.name:
-                    self._restore_transition = (prev, float("inf"))      # before: the poll must not adopt it
-                    self.client.request("SetCurrentSceneTransition", {"transitionName": transition.name},
-                                        timeout=self.cfg.request_timeout)
+                    self._restore_transition = (prev, time.monotonic())
+                    self._select_transition(transition.name)
+                    self._transition_ended.clear()
+                    self._playing_transition = transition.name
                     self._restore_transition = (prev, time.monotonic() + transition.duration_ms / 1000.0 + 0.3)
+                    special = True
             except Exception as e:
                 log.warning("custom transition %r not used: %s", transition.name, e)
+                self._put_back_transition(force=True)
+                if self._restore_transition is not None:
+                    self.on_switch_result(SceneSwitchFailed(time.monotonic(), scene, cid, str(e)))
+                    return
         with self._lock:
             uuid = next((s.uuid for s in self.scenes if s.name == scene), "")
             self._expected.append((scene, time.monotonic()))
@@ -454,7 +516,7 @@ class ObsController:
             self.client.request("SetCurrentProgramScene", data, timeout=self.cfg.request_timeout)
             rt = (time.perf_counter() - t0) * 1000
             self.last_round_trip_ms = rt
-            self.on_switch_result(SceneSwitchConfirmed(time.monotonic(), scene, cid, rt))
+            self.on_switch_result(SceneSwitchConfirmed(time.monotonic(), scene, cid, rt, special))
         except TimeoutError as e:
             # OBS may still apply it: keep it "expected" so a late change is not taken for the operator
             log.warning("scene switch to %s timed out: %s", scene, e)

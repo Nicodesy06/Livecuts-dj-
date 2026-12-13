@@ -142,11 +142,13 @@ class AppController:
         self.motion: Optional[ZoomAnimator] = None
         self._special: Optional[TransitionInfo] = None
         self._special_probing = ""
+        self._next_probe = 0.0
         self._styles: dict[int, str] = {}           # correlation id -> cut style
         self._prepared: dict[int, str] = {}         # incoming scene set to 1 + a, off air
         self._pushed: dict[int, str] = {}           # outgoing scene pushing in before the cut
         self._zoom_inflight: dict[int, tuple] = {}  # (incoming, outgoing) waiting for OBS
         self._last_style = ""
+        self._inward = True
         self.decisions: deque[DirectorDecisionEvent] = deque(maxlen=300)
         self.status = DirectorStatus.OFF
         self.message = ""
@@ -166,6 +168,7 @@ class AppController:
         self.calibration: Optional[CalibrationRunner] = None
         self.registry = CameraRegistry.from_configs(self.config.cameras)
         self.engine = self._build_engine()
+        self.obs.on_record_start = lambda: self._post("record_start")
         self.obs.on_external_change = lambda e: self._post("external", e)
         self.obs.on_switch_result = lambda e: self._post("switch_result", e)
         self.obs.on_program_changed = lambda e: self._post("program", e)
@@ -298,7 +301,7 @@ class AppController:
                 self.obs.reconnect_now()
             else:
                 self.obs.stop()
-        self.styler.cfg = cfg.transitions
+        self.styler = CutStyler(cfg.transitions)
         self._special = None                    # re-read the custom transition before its next use
         self._sync_motion(restart=reconnect_obs)
 
@@ -314,18 +317,21 @@ class AppController:
             self.motion = ZoomAnimator(o.host, o.port, lambda: self.secrets.get(SECRET_KEY),
                                        self.config_manager.path.parent / "zoom_restore.json")
             self.motion.start()
+        if self.motion is not None:
+            self.motion.excluded_input = self.config.transitions.intro_input.strip()
 
     def _probe_special(self) -> None:
         """Read the custom transition's change point once (background: never blocks a cut)."""
         t = self.config.transitions
-        if not (t.special and t.special_name) or not self.obs.connected:
+        if not (t.special and t.special_name) or not self.obs.connected or time.monotonic() < self._next_probe:
             return
         if (self._special is not None and self._special.name == t.special_name) or self._special_probing:
             return
+        self._next_probe = time.monotonic() + 2.0
         self._special_probing = t.special_name
 
         def run(name=t.special_name):
-            info = self.obs.probe_transition(name)
+            info = self.obs.probe_transition(name, force_cut=t.random_cuts)
             if info is not None and info.name == self.config.transitions.special_name:
                 self._special = info
                 log.info("custom transition %s: change after %.0f ms", name, info.point_ms)
@@ -351,7 +357,7 @@ class AppController:
             self._styles[d.correlation_id] = style
             if style == SPECIAL:
                 self.engine.advance_pending(d.correlation_id, lead, now)
-            elif style == ZOOM and self.motion is not None:
+            elif style == ZOOM and t.zoom_style != "continuous" and self.motion is not None:
                 self.motion.prepare(d.candidate_camera, t.zoom_amount)
                 self._prepared[d.correlation_id] = d.candidate_camera
         period = snap.beat.period if snap is not None else 0.0
@@ -441,7 +447,22 @@ class AppController:
             except queue.Empty:
                 return
             kind = cmd[0]
-            if kind == "start":
+            if kind == "record_start":
+                if self.status == DirectorStatus.LIVE and not self.shadow:
+                    self.styler.reset()
+                    name = self.config.transitions.intro_input.strip()
+                    if name:
+                        def play_intro(source=name):
+                            try:
+                                self.obs.restart_intro(source)
+                            except Exception as exc:
+                                log.warning("Cannot play OBS intro %r: %s", source, exc)
+                        threading.Thread(target=play_intro, name="obs-intro", daemon=True).start()
+            elif kind == "start":
+                self.styler.reset()
+                self._inward = True
+                self._special = None
+                self._next_probe = 0.0
                 self.engine = self._build_engine()
                 if self.obs.connected and self.registry.get(self.obs.program):
                     # start from what is on air if it is one of our cameras; otherwise the
@@ -513,6 +534,14 @@ class AppController:
                 self.decision_log.write(type(ev).__name__, ev)
                 info = self._inflight.pop(ev.correlation_id, None)
                 zi = self._zoom_inflight.pop(ev.correlation_id, None)
+                if info and isinstance(ev, SceneSwitchConfirmed) and self.status == DirectorStatus.LIVE:
+                    self.styler.on_cut(SPECIAL if ev.special else CUT)
+                    if not self.shadow and self.motion and self.config.transitions.zoom_style == "continuous":
+                        incoming, outgoing = info
+                        self._drift(incoming)
+                        if outgoing and outgoing != incoming:
+                            duration = self._special.duration_ms if ev.special and self._special else self.obs.transition_ms
+                            self.motion.reset(outgoing, duration / 1000.0 + 0.3)
                 if zi is not None and self.motion is not None:
                     incoming, outgoing = zi
                     if isinstance(ev, SceneSwitchConfirmed):
@@ -567,6 +596,8 @@ class AppController:
                 for m in missing:
                     log.warning("camera scene '%s' no longer exists in OBS", m)
             elif kind == "rebuild":
+                self._zoom_reset_all()
+                self._next_probe = 0.0
                 # settings changed mid-session: keep the editorial state so the new
                 # parameters cannot cause a burst of cuts (history, cut times, override)
                 old = self.engine
@@ -583,6 +614,12 @@ class AppController:
                 if self.engine._mix_shot and cam is not None:
                     self.engine._open_mix_shot()      # a mixer shot keeps its gesture window
                     self.engine.shot_target = old.shot_target
+
+    def _drift(self, scene: str) -> None:
+        cfg = self.config.transitions
+        if self.motion and cfg.zoom and cfg.zoom_style == "continuous" and self.registry.get(scene):
+            self.motion.drift(scene, cfg.zoom_amount, self._inward)
+            self._inward = not self._inward
 
     def _tick(self) -> None:
         st = self.status
@@ -604,6 +641,8 @@ class AppController:
                 if st == DirectorStatus.LIVE:
                     self.engine.pending = None
                     self._lost_obs_while_live = True
+                    self._special = None
+                    self._zoom_reset_all()
                 self._set_status(DirectorStatus.ARMED, "waiting for OBS connection")
                 return
             if st != DirectorStatus.LIVE:
@@ -619,6 +658,7 @@ class AppController:
                 self._lost_obs_while_live = False
                 self.airtime.on_program(prog or None, now)
                 self._set_status(DirectorStatus.LIVE, "")
+                self._drift(prog)
         elif st != DirectorStatus.SHADOW:
             for c in self.registry:
                 if not self.obs.scenes_valid:
@@ -665,13 +705,13 @@ class AppController:
             self.airtime.on_program(d.candidate_camera, d.t)      # Shadow: the decision is the "air"
             return
         scene = d.candidate_camera
-        style = self._styles.pop(d.correlation_id, None) or self.styler.plan(d, 0.0, None)
+        lead = self._special.lead if self.config.transitions.random_cuts and self._special else None
+        style = self._styles.pop(d.correlation_id, None) or self.styler.plan(d, 0.0, lead)
         self._prepared.pop(d.correlation_id, None)
         self._pushed.pop(d.correlation_id, None)
         if style == SPECIAL and self._special is None:
             style = CUT
-        self.styler.on_cut(style)
-        if style == ZOOM and self.motion is not None:
+        if style == ZOOM and self.motion is not None and self.config.transitions.zoom_style != "continuous":
             self._zoom_inflight[d.correlation_id] = (scene, previous)
         req = SceneSwitchRequested(time.monotonic(), scene, d.correlation_id)
         self.decision_log.write("SceneSwitchRequested", req)

@@ -23,8 +23,10 @@ OP_REQUEST_RESPONSE = 7
 SUB_GENERAL = 1 << 0
 SUB_CONFIG = 1 << 1
 SUB_SCENES = 1 << 2
+SUB_TRANSITIONS = 1 << 4
+SUB_OUTPUTS = 1 << 6
 SUB_UI = 1 << 10
-EVENT_SUBSCRIPTIONS = SUB_GENERAL | SUB_CONFIG | SUB_SCENES | SUB_UI
+EVENT_SUBSCRIPTIONS = SUB_GENERAL | SUB_CONFIG | SUB_SCENES | SUB_UI | SUB_TRANSITIONS | SUB_OUTPUTS
 
 # WebSocketCloseCode values we treat specially
 CLOSE_AUTHENTICATION_FAILED = 4009
@@ -42,6 +44,7 @@ ALLOWED_REQUESTS = frozenset({
     "GetStudioModeEnabled",
     "GetSceneCollectionList",
     "SetCurrentProgramScene",
+    "TriggerMediaInputAction",  # restart the explicitly configured intro only
     "GetSourceScreenshot",
     "GetSceneTransitionList",
     "GetCurrentSceneTransition",

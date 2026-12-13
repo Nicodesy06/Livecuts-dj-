@@ -17,6 +17,7 @@ Deterministic and independent of the engine's choice of *what* and *when*:
 
 from __future__ import annotations
 
+import random
 from typing import Optional
 
 from dj_director.config.schema import TransitionsConfig
@@ -42,7 +43,11 @@ def is_moment(d: DirectorDecisionEvent) -> bool:
 class CutStyler:
     def __init__(self, cfg: TransitionsConfig) -> None:
         self.cfg = cfg
-        self.since_special = 0             # cuts made since the last custom transition
+        self.reset()
+
+    def reset(self) -> None:
+        self.since_special = 0
+        self.target = random.randint(*sorted((self.cfg.cut_min, self.cfg.cut_max)))
 
     def plan(self, d: DirectorDecisionEvent, wait_s: float, special_lead: Optional[float]) -> str:
         """Style of the cut ``d`` that will happen in ``wait_s`` s."""
@@ -50,6 +55,10 @@ class CutStyler:
         if is_emergency(d.reason):
             return CUT
         if c.special and c.special_name and special_lead is not None and not is_gesture(d.reason):
+            if c.random_cuts:
+                if self.since_special >= self.target:
+                    return SPECIAL
+                return ZOOM if c.zoom and wait_s >= ZOOM_MIN_WAIT else CUT
             n = max(3, int(c.special_every))
             count = self.since_special + 1
             on_time = wait_s >= special_lead + 0.03
@@ -61,4 +70,7 @@ class CutStyler:
         return CUT
 
     def on_cut(self, style: str) -> None:
-        self.since_special = 0 if style == SPECIAL else self.since_special + 1
+        if style == SPECIAL:
+            self.reset()
+        else:
+            self.since_special += 1

@@ -324,7 +324,7 @@ quando il taglio è programmato (`SCHEDULE`), in modo deterministico:
 - il taglio programmato viene **anticipato** del punto di cambio (`engine.advance_pending`), così
   l'immagine cambia sul beat;
 - sul thread dei comandi: `GetCurrentSceneTransition`, `SetCurrentSceneTransition(speciale)`,
-  `SetCurrentProgramScene`, poi la transizione precedente torna al suo posto alla fine (durata + 0,3 s)
+  `SetCurrentProgramScene`, poi il controller verifica il ripristino dopo `SceneTransitionEnded` (con temporizzatore di riserva)
   e in ogni caso **prima del taglio successivo**.
 
 **Zoom** (`obs/motion.py`, connessione propria con soli `GetVideoSettings`, `GetSceneItemList`,

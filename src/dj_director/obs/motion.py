@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import queue
 import threading
 import time
@@ -110,6 +111,11 @@ def ease_out(x: float) -> float:
     return 1.0 - (1.0 - x) ** 3
 
 
+def drift_curve(x: float) -> float:
+    # 63% in eight seconds, then progressively slower. Negligible motion after 64s.
+    return -math.expm1(-8.0 * x) / -math.expm1(-8.0)
+
+
 def zoom_timing(beat_period: float) -> tuple[float, float]:
     """(push, settle) durations: half a beat and one beat, kept within a pleasant range."""
     if beat_period <= 0:
@@ -136,6 +142,7 @@ class ZoomAnimator:
         self.state = "off"
         self.error = ""
         self.frames_sent = 0
+        self.excluded_input = ""
         self._q: queue.Queue = queue.Queue()
         self._scenes: dict[str, _Scene] = {}
         self._anims: dict[str, tuple] = {}         # scene -> (t0, dur, k0, k1, ease)
@@ -172,6 +179,10 @@ class ZoomAnimator:
     def push(self, scene: str, amount: float, duration: float) -> None:
         """On-air scene pushes in to 1 + a (the cut follows)."""
         self._q.put(("anim", scene, duration, None, 1.0 + amount, ease_in))
+
+    def drift(self, scene: str, amount: float, inward: bool) -> None:
+        start, end = (1.0, 1.0 + amount) if inward else (1.0 + amount, 1.0)
+        self._q.put(("anim", scene, 64.0, start, end, drift_curve))
 
     def settle(self, scene: str, duration: float) -> None:
         """Scene that just went on air eases back to 1 from wherever it is."""
@@ -239,11 +250,13 @@ class ZoomAnimator:
             return
         kind, scene = cmd[0], cmd[1] if len(cmd) > 1 else None
         if kind == "anim":
-            _, scene, dur, _k0, k1, ease = cmd
+            _, scene, dur, k0, k1, ease = cmd
             st = self._scene(scene, now)
             if st is None:
                 return
             self._resets = [(d, s) for d, s in self._resets if s != scene]
+            if k0 is not None and abs(st.k - k0) > 1e-6:
+                self._apply(scene, st, k0)
             if dur <= 0:
                 self._anims.pop(scene, None)
                 self._apply(scene, st, k1)
@@ -286,6 +299,8 @@ class ZoomAnimator:
         try:
             items = self.client.request("GetSceneItemList", {"sceneName": scene},
                                         timeout=self.timeout).get("sceneItems", [])
+            if self.excluded_input:
+                items = [i for i in items if i.get("sourceName") != self.excluded_input]
             it = pick_item(items)
             if it is None:
                 raise ValueError("no zoomable item")

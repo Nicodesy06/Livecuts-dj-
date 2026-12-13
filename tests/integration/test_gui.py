@@ -254,11 +254,17 @@ def test_director_page_cut_look_reads_obs_transitions_and_saves(qapp):
         page.zoom_amount.setValue(6)
         page.special.setChecked(True)
         page.special_every.setValue(20)
+        page.random_cuts.setChecked(True)
+        page.zoom_style.setCurrentIndex(page.zoom_style.findData("continuous"))
+        page.intro_input.setText("HMIntro")
+        assert not page.special_moments.isEnabled() and page.cut_min.isEnabled()
         page.save()
         t = ctrl.config.transitions
         assert (t.zoom, t.zoom_amount, t.special, t.special_name, t.special_every) == (
             True, 0.06, True, "Stinger DJ", 20)
         assert ConfigManager().load().transitions == t
+        assert t.random_cuts and (t.cut_min, t.cut_max) == (25, 30)
+        assert (t.intro_input, t.zoom_style) == ("HMIntro", "continuous")
         deadline = time.time() + 5
         while time.time() < deadline and (ctrl.motion is None or ctrl.motion.state != "running"):
             time.sleep(0.05)

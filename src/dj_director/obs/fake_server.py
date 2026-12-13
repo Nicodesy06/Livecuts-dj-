@@ -179,6 +179,8 @@ class FakeObsServer:
             resp = {"studioModeEnabled": self.studio_mode}
         elif rtype == "GetSceneCollectionList":
             resp = {"currentSceneCollectionName": self.collection, "sceneCollections": [self.collection]}
+        elif rtype == "TriggerMediaInputAction":
+            ok = data.get("mediaAction") == "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"
         elif rtype == "SetCurrentProgramScene":
             name = data.get("sceneName") or next(
                 (s["sceneName"] for s in self.scenes if s["sceneUuid"] == data.get("sceneUuid")), None)

@@ -170,6 +170,8 @@ _RANGES: dict[str, tuple[float, float]] = {
     "ai_influence": (0.0, 2.0),
     "zoom_amount": (0.01, 0.10),
     "special_every": (3, 200),
+    "cut_min": (1, 200),
+    "cut_max": (1, 200),
 }
 
 VISION_RATES = ("low", "normal", "high")          # screenshot requests per second: 5 / 10 / 16
@@ -328,7 +330,7 @@ class VisionConfig:
     review_frames: bool = True        # keep two small stills per cut for the post-set review
 
 
-ZOOM_STYLES = ("through", "settle")
+ZOOM_STYLES = ("through", "settle", "continuous")
 
 
 @dataclass
@@ -336,11 +338,15 @@ class TransitionsConfig:
     """How cuts look in OBS (0.6). Both effects are opt-in."""
     zoom: bool = False                # light zoom between shots (animates the camera's item in OBS)
     zoom_amount: float = 0.04         # 4 %: outgoing shot pushes in, incoming one settles from +4 %
-    zoom_style: str = "through"       # "through" (out pushes in + in settles) | "settle" (incoming only)
+    zoom_style: str = "through"       # through | settle | continuous
     special: bool = False             # now and then, the user's own OBS transition instead of a cut
     special_name: str = ""            # an OBS transition (e.g. a stinger)
     special_every: int = 25           # about one cut in N
     special_on_moments: bool = True   # prefer drops, re-entries and phrase starts
+    random_cuts: bool = False
+    cut_min: int = 25
+    cut_max: int = 30
+    intro_input: str = ""            # existing OBS media source, restarted on recording start
 
 
 @dataclass

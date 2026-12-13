@@ -207,6 +207,7 @@ class SceneSwitchConfirmed:
     scene: str
     correlation_id: int
     round_trip_ms: float
+    special: bool = False
 
 
 @dataclass(frozen=True)

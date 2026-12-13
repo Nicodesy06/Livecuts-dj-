@@ -323,10 +323,11 @@ Altri casi nella [guida completa](docs/GUIDA_UTENTE.md#12-risoluzione-dei-proble
   - in lettura: versione, elenco scene, collezione di scene, stato dello Studio Mode, istantanea di una
     scena, elenco e dati delle transizioni, impostazioni video;
   - il cambio della scena Program;
-  - solo se attivi le opzioni della 0.6: la scelta della tua transizione per un singolo taglio (poi
-    rimette quella di prima) e, per lo zoom, posizione e scala della camera nella sua scena per una
-    frazione di secondo, rimesse sempre come le aveva trovate. Lo zoom usa una connessione separata con
-    solo i quattro comandi che gli servono.
+  - se abiliti gli effetti, imposta la transizione per un cambio e controlla il ripristino.
+    Lo zoom usa una connessione dedicata per regolare e ripristinare posizione e scala della camera.
+    Puoi scegliere uno zoom continuo e una frequenza casuale per lo Stinger.
+  - se imposti una fonte di apertura, in LIVE riavvia quel contenuto multimediale quando inizi
+    a registrare in OBS. Vedi [la guida](docs/GUIDA_UTENTE.md).
 
   **Non** crea né elimina scene, sorgenti o transizioni, **non** tocca filtri, audio o impostazioni e
   **non** avvia né ferma registrazione o streaming. Lo garantisce un elenco di comandi consentiti nel
